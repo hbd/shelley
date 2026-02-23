@@ -1,0 +1,334 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	openai "github.com/sashabaranov/go-openai"
+
+	ctxpkg "github.com/hbd/shelley/context"
+	"github.com/hbd/shelley/llm"
+	"github.com/hbd/shelley/safety"
+)
+
+// Ensure Model satisfies tea.Model interface.
+var _ tea.Model = Model{}
+
+const debounceDelay = 500 * time.Millisecond
+
+// state represents the current TUI state.
+type state int
+
+const (
+	stateIdle       state = iota
+	stateStreaming         // LLM is streaming a command
+	stateReady             // command is ready to execute
+	stateConfirming        // command flagged as unsafe, awaiting y/n
+)
+
+// Model is the bubbletea model for the TUI.
+type Model struct {
+	// Dependencies
+	client *openai.Client
+	model  string
+
+	// UI components
+	input textinput.Model
+	width int
+
+	// State
+	state       state
+	debounceTag int
+	command     string
+	warning     string
+	err          error
+	systemPrompt string
+	finalCmd     string // command to execute after TUI exits
+
+	// Stream cancellation
+	streamCancel context.CancelFunc
+}
+
+// FinalCommand returns the command to execute after the TUI exits, if any.
+func (m Model) FinalCommand() string {
+	return m.finalCmd
+}
+
+// New creates a new TUI model.
+func New(client *openai.Client, model string) Model {
+	ti := textinput.New()
+	ti.Placeholder = "describe what you want to do..."
+	ti.Focus()
+	ti.CharLimit = 500
+	ti.Prompt = "> "
+
+	// Gather context and build system prompt
+	info := ctxpkg.Gather()
+	sysPrompt := llm.BuildSystemPrompt(info)
+
+	return Model{
+		client:       client,
+		model:        model,
+		input:        ti,
+		state:        stateIdle,
+		systemPrompt: sysPrompt,
+	}
+}
+
+func (m Model) Init() tea.Cmd {
+	return textinput.Blink
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.input.Width = msg.Width - 6 // account for border + padding
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+
+	case debounceMsg:
+		return m.handleDebounce(msg)
+
+	case streamChunkMsg:
+		return m.handleStreamChunk(msg)
+
+	case streamErrMsg:
+		m.err = msg.err
+		m.state = stateIdle
+		return m, nil
+
+	}
+
+	// Pass through to textinput
+	if m.state == stateIdle || m.state == stateStreaming {
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if isCtrlC(msg) {
+		return m, tea.Quit
+	}
+
+	switch m.state {
+	case stateIdle, stateStreaming:
+		if isEnter(msg) && m.state == stateIdle && m.command == "" && m.input.Value() != "" {
+			// If user presses enter with no command yet, trigger immediately
+			m.cancelStream()
+			m.debounceTag++
+			m.state = stateStreaming
+			m.command = ""
+			m.err = nil
+
+			ctx, cancel := context.WithCancel(context.Background())
+			m.streamCancel = cancel
+
+			return m, streamCompletion(m.client, m.model, m.systemPrompt, m.input.Value(), ctx)
+		}
+
+		if isEnter(msg) {
+			// Do nothing if there's no command ready
+			return m, nil
+		}
+
+		// Any keystroke cancels current stream and restarts debounce
+		m.cancelStream()
+		m.state = stateIdle
+		m.command = ""
+		m.err = nil
+		m.debounceTag++
+
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+
+		if m.input.Value() == "" {
+			return m, cmd
+		}
+
+		return m, tea.Batch(cmd, debounceCmd(m.debounceTag))
+
+	case stateReady:
+		if isEnter(msg) {
+			// Store command and exit TUI — main.go will execute it
+			m.finalCmd = m.command
+			return m, tea.Quit
+		}
+		if isEsc(msg) {
+			// Cancel, go back to idle
+			m.state = stateIdle
+			m.command = ""
+			return m, nil
+		}
+		// Any other key: start editing again
+		m.state = stateIdle
+		m.command = ""
+		m.debounceTag++
+
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, tea.Batch(cmd, debounceCmd(m.debounceTag))
+
+	case stateConfirming:
+		if isRune(msg, 'y') || isRune(msg, 'Y') {
+			m.finalCmd = m.command
+			return m, tea.Quit
+		}
+		// Any other key cancels
+		m.state = stateIdle
+		m.command = ""
+		m.warning = ""
+		return m, nil
+
+	}
+
+	return m, nil
+}
+
+func (m Model) handleDebounce(msg debounceMsg) (tea.Model, tea.Cmd) {
+	// Only proceed if this debounce tag matches (no keystrokes since)
+	if msg.tag != m.debounceTag {
+		return m, nil
+	}
+
+	prompt := m.input.Value()
+	if prompt == "" {
+		return m, nil
+	}
+
+	m.state = stateStreaming
+	m.command = ""
+	m.err = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.streamCancel = cancel
+
+	return m, streamCompletion(m.client, m.model, m.systemPrompt, prompt, ctx)
+}
+
+func (m Model) handleStreamChunk(msg streamChunkMsg) (tea.Model, tea.Cmd) {
+	if m.state != stateStreaming {
+		// Stream was cancelled, ignore late chunks
+		return m, nil
+	}
+
+	if msg.done {
+		// Stream complete — clean up the command and check safety
+		m.command = cleanCommand(m.command)
+		if warning := safety.Check(m.command); warning != "" {
+			m.warning = warning
+			m.state = stateConfirming
+		} else {
+			m.state = stateReady
+		}
+		return m, nil
+	}
+
+	m.command += msg.content
+
+	return m, continueStream(msg.stream)
+}
+
+func (m *Model) cancelStream() {
+	if m.streamCancel != nil {
+		m.streamCancel()
+		m.streamCancel = nil
+	}
+}
+
+// cleanCommand strips markdown code fences and whitespace from LLM output.
+func cleanCommand(s string) string {
+	s = strings.TrimSpace(s)
+	// Strip ```bash or ``` fences
+	if strings.HasPrefix(s, "```") {
+		lines := strings.Split(s, "\n")
+		if len(lines) >= 2 {
+			lines = lines[1:] // remove opening fence
+		}
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+			lines = lines[:len(lines)-1] // remove closing fence
+		}
+		s = strings.Join(lines, "\n")
+	}
+	return strings.TrimSpace(s)
+}
+
+func (m Model) View() string {
+	w := m.width
+	if w == 0 {
+		w = 80
+	}
+	boxWidth := w - 2
+
+	var sections []string
+
+	// 1. Prompt input
+	inputBox := promptStyle.Width(boxWidth).Render(m.input.View())
+	sections = append(sections, inputBox)
+
+	// 2. Command box
+	commandContent := m.commandView()
+	if commandContent != "" {
+		var cmdStyle lipgloss.Style
+		switch m.state {
+		case stateStreaming:
+			cmdStyle = commandStreamingStyle
+		case stateConfirming:
+			cmdStyle = commandUnsafeStyle
+		default:
+			cmdStyle = commandReadyStyle
+		}
+		cmdBox := cmdStyle.Width(boxWidth).Render(commandContent)
+		sections = append(sections, cmdBox)
+	}
+
+	// 3. Status bar
+	sections = append(sections, statusStyle.Render(m.statusText()))
+
+	return lipgloss.JoinVertical(lipgloss.Left, sections...)
+}
+
+func (m Model) commandView() string {
+	switch m.state {
+	case stateStreaming:
+		if m.command == "" {
+			return streamingText.Render("thinking...")
+		}
+		return m.command + streamingText.Render("...")
+	case stateReady:
+		return m.command
+	case stateConfirming:
+		return m.command + "\n" +
+			warningStyle.Render(m.warning) + "\n" +
+			confirmStyle.Render("execute anyway? (y/N)")
+	default:
+		if m.err != nil {
+			return warningStyle.Render(fmt.Sprintf("error: %v", m.err))
+		}
+		return ""
+	}
+}
+
+func (m Model) statusText() string {
+	switch m.state {
+	case stateStreaming:
+		return "streaming... | ctrl+c to quit"
+	case stateReady:
+		return "enter to execute | esc to cancel | ctrl+c to quit"
+	case stateConfirming:
+		return "y to confirm | any key to cancel | ctrl+c to quit"
+	default:
+		return "type a prompt | ctrl+c to quit"
+	}
+}
