@@ -14,6 +14,14 @@ func isEsc(msg tea.KeyMsg) bool {
 	return msg.Type == tea.KeyEsc
 }
 
+func isUp(msg tea.KeyMsg) bool {
+	return msg.Type == tea.KeyUp
+}
+
+func isDown(msg tea.KeyMsg) bool {
+	return msg.Type == tea.KeyDown
+}
+
 func isRune(msg tea.KeyMsg, r rune) bool {
 	return msg.Type == tea.KeyRunes && len(msg.Runes) == 1 && msg.Runes[0] == r
 }

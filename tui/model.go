@@ -12,6 +12,7 @@ import (
 	openai "github.com/sashabaranov/go-openai"
 
 	ctxpkg "github.com/hbd/shelley/context"
+	"github.com/hbd/shelley/history"
 	"github.com/hbd/shelley/llm"
 	"github.com/hbd/shelley/safety"
 )
@@ -49,6 +50,10 @@ type Model struct {
 	err          error
 	systemPrompt string
 	finalCmd     string // command to execute after TUI exits
+	finalPrompt  string // prompt that generated the final command
+
+	// History
+	history *history.History
 
 	// Stream cancellation
 	streamCancel context.CancelFunc
@@ -57,6 +62,11 @@ type Model struct {
 // FinalCommand returns the command to execute after the TUI exits, if any.
 func (m Model) FinalCommand() string {
 	return m.finalCmd
+}
+
+// FinalPrompt returns the prompt that generated the final command.
+func (m Model) FinalPrompt() string {
+	return m.finalPrompt
 }
 
 // New creates a new TUI model.
@@ -77,6 +87,7 @@ func New(client *openai.Client, model string) Model {
 		input:        ti,
 		state:        stateIdle,
 		systemPrompt: sysPrompt,
+		history:      history.Load(),
 	}
 }
 
@@ -124,6 +135,32 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch m.state {
 	case stateIdle, stateStreaming:
+		// Arrow-up/down: browse prompt history
+		if m.state == stateIdle && isUp(msg) {
+			if entry, ok := m.history.Up(m.input.Value()); ok {
+				m.input.SetValue(entry.Prompt)
+				m.input.CursorEnd()
+				m.command = entry.Command
+				if m.command != "" {
+					m.state = stateReady
+				}
+			}
+			return m, nil
+		}
+		if m.state == stateIdle && isDown(msg) {
+			if entry, ok := m.history.Down(); ok {
+				m.input.SetValue(entry.Prompt)
+				m.input.CursorEnd()
+				m.command = entry.Command
+				if m.command != "" {
+					m.state = stateReady
+				} else {
+					m.state = stateIdle
+				}
+			}
+			return m, nil
+		}
+
 		if isEnter(msg) && m.state == stateIdle && m.command == "" && m.input.Value() != "" {
 			// If user presses enter with no command yet, trigger immediately
 			m.cancelStream()
@@ -131,6 +168,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = stateStreaming
 			m.command = ""
 			m.err = nil
+			m.history.Reset()
 
 			ctx, cancel := context.WithCancel(context.Background())
 			m.streamCancel = cancel
@@ -144,6 +182,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 		// Any keystroke cancels current stream and restarts debounce
+		m.history.Reset()
 		m.cancelStream()
 		m.state = stateIdle
 		m.command = ""
@@ -162,16 +201,42 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case stateReady:
 		if isEnter(msg) {
 			// Store command and exit TUI — main.go will execute it
+			m.finalPrompt = m.input.Value()
 			m.finalCmd = m.command
+			m.history.Append(m.finalPrompt, m.finalCmd)
 			return m, tea.Quit
+		}
+		if isUp(msg) {
+			if entry, ok := m.history.Up(m.input.Value()); ok {
+				m.input.SetValue(entry.Prompt)
+				m.input.CursorEnd()
+				m.command = entry.Command
+				if m.command == "" {
+					m.state = stateIdle
+				}
+			}
+			return m, nil
+		}
+		if isDown(msg) {
+			if entry, ok := m.history.Down(); ok {
+				m.input.SetValue(entry.Prompt)
+				m.input.CursorEnd()
+				m.command = entry.Command
+				if m.command == "" {
+					m.state = stateIdle
+				}
+			}
+			return m, nil
 		}
 		if isEsc(msg) {
 			// Cancel, go back to idle
 			m.state = stateIdle
 			m.command = ""
+			m.history.Reset()
 			return m, nil
 		}
 		// Any other key: start editing again
+		m.history.Reset()
 		m.state = stateIdle
 		m.command = ""
 		m.debounceTag++
@@ -182,7 +247,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case stateConfirming:
 		if isRune(msg, 'y') || isRune(msg, 'Y') {
+			m.finalPrompt = m.input.Value()
 			m.finalCmd = m.command
+			m.history.Append(m.finalPrompt, m.finalCmd)
 			return m, tea.Quit
 		}
 		// Any other key cancels
