@@ -7,3 +7,4 @@ shelley
 *.test
 *.out
 .env
+.testrun/

@@ -27,14 +27,17 @@ jk() {
     command rm -f "$tmpfile"
     if [[ -n "$cmd" ]]; then
       print -s -- "$cmd"
-      echo "$ $cmd"
-      eval "$cmd"
+      print -r -- "$ $cmd"
+      local runfile="${TMPDIR:-/tmp}/shelley-run-$$"
+      printf '%s\n' "$cmd" > "$runfile"
+      . "$runfile"
       local rc=$?
+      command rm -f "$runfile"
       if [[ $rc -ne 0 ]]; then
         command mkdir -p "$(dirname "$errfile")"
         printf '{"command":"%s","exit_code":%d}\n' \
-          "$(echo "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
-        echo "command failed (exit $rc) — run jk --fix to retry with error context"
+          "$(print -r -- "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
+        print "command failed (exit $rc) — run jk --fix to retry with error context"
       else
         command rm -f "$errfile" 2>/dev/null
       fi
@@ -53,14 +56,17 @@ jk() {
     command rm -f "$tmpfile"
     if [[ -n "$cmd" ]]; then
       history -s -- "$cmd"
-      echo "$ $cmd"
-      eval "$cmd"
+      printf '$ %s\n' "$cmd"
+      local runfile="${TMPDIR:-/tmp}/shelley-run-$$"
+      printf '%s\n' "$cmd" > "$runfile"
+      . "$runfile"
       local rc=$?
+      command rm -f "$runfile"
       if [[ $rc -ne 0 ]]; then
         command mkdir -p "$(dirname "$errfile")"
         printf '{"command":"%s","exit_code":%d}\n' \
-          "$(echo "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
-        echo "command failed (exit $rc) — run jk --fix to retry with error context"
+          "$(printf '%s' "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
+        printf 'command failed (exit %d) — run jk --fix to retry with error context\n' "$rc"
       else
         command rm -f "$errfile" 2>/dev/null
       fi
