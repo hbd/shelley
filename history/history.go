@@ -112,3 +112,13 @@ func (h *History) Reset() {
 	h.pos = -1
 	h.draft = ""
 }
+
+// FindByCommand returns the most recent prompt that generated the given command.
+func (h *History) FindByCommand(command string) string {
+	for i := len(h.entries) - 1; i >= 0; i-- {
+		if h.entries[i].Command == command {
+			return h.entries[i].Prompt
+		}
+	}
+	return ""
+}

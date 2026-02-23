@@ -46,6 +46,11 @@ var (
 			Foreground(colorRed).
 			Bold(true)
 
+	// Syntax warning text (yellow, non-blocking)
+	syntaxWarningStyle = lipgloss.NewStyle().
+				Foreground(colorYellow).
+				Bold(true)
+
 	// Streaming indicator
 	streamingText = lipgloss.NewStyle().
 			Foreground(colorYellow).

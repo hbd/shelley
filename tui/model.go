@@ -28,9 +28,20 @@ type state int
 const (
 	stateIdle       state = iota
 	stateStreaming         // LLM is streaming a command
+	stateValidating        // running syntax check on completed command
 	stateReady             // command is ready to execute
 	stateConfirming        // command flagged as unsafe, awaiting y/n
 )
+
+// FixInfo carries context from a previously failed command for --fix mode.
+type FixInfo struct {
+	Command  string
+	ExitCode int
+	Prompt   string // original prompt that generated the failed command
+}
+
+// startFixMsg triggers auto-streaming in --fix mode.
+type startFixMsg struct{}
 
 // Model is the bubbletea model for the TUI.
 type Model struct {
@@ -43,14 +54,16 @@ type Model struct {
 	width int
 
 	// State
-	state       state
-	debounceTag int
-	command     string
-	warning     string
-	err          error
-	systemPrompt string
-	finalCmd     string // command to execute after TUI exits
-	finalPrompt  string // prompt that generated the final command
+	state         state
+	debounceTag   int
+	command       string
+	warning       string
+	syntaxWarning string // yellow warning from bash -n validation
+	err           error
+	systemPrompt  string
+	finalCmd      string // command to execute after TUI exits
+	finalPrompt   string // prompt that generated the final command
+	fixMode       bool   // true when launched via --fix
 
 	// History
 	history *history.History
@@ -69,8 +82,8 @@ func (m Model) FinalPrompt() string {
 	return m.finalPrompt
 }
 
-// New creates a new TUI model.
-func New(client *openai.Client, model string) Model {
+// New creates a new TUI model. Pass a non-nil FixInfo to enter --fix mode.
+func New(client *openai.Client, model string, fix *FixInfo) Model {
 	ti := textinput.New()
 	ti.Placeholder = "describe what you want to do..."
 	ti.Focus()
@@ -79,7 +92,18 @@ func New(client *openai.Client, model string) Model {
 
 	// Gather context and build system prompt
 	info := ctxpkg.Gather()
-	sysPrompt := llm.BuildSystemPrompt(info)
+	var sysPrompt string
+	var fixMode bool
+
+	if fix != nil {
+		sysPrompt = llm.BuildFixPrompt(info, fix.Command, fix.ExitCode)
+		if fix.Prompt != "" {
+			ti.SetValue(fix.Prompt)
+		}
+		fixMode = true
+	} else {
+		sysPrompt = llm.BuildSystemPrompt(info)
+	}
 
 	return Model{
 		client:       client,
@@ -88,10 +112,14 @@ func New(client *openai.Client, model string) Model {
 		state:        stateIdle,
 		systemPrompt: sysPrompt,
 		history:      history.Load(),
+		fixMode:      fixMode,
 	}
 }
 
 func (m Model) Init() tea.Cmd {
+	if m.fixMode {
+		return tea.Batch(textinput.Blink, func() tea.Msg { return startFixMsg{} })
+	}
 	return textinput.Blink
 }
 
@@ -116,6 +144,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.state = stateIdle
 		return m, nil
 
+	case validateResultMsg:
+		if m.state != stateValidating {
+			return m, nil
+		}
+		if msg.syntaxErr != "" {
+			m.syntaxWarning = msg.syntaxErr
+		}
+		if warning := safety.Check(m.command); warning != "" {
+			m.warning = warning
+			m.state = stateConfirming
+		} else {
+			m.state = stateReady
+		}
+		return m, nil
+
+	case startFixMsg:
+		m.state = stateStreaming
+		m.command = ""
+		m.err = nil
+		ctx, cancel := context.WithCancel(context.Background())
+		m.streamCancel = cancel
+		return m, streamCompletion(m.client, m.model, m.systemPrompt, m.input.Value(), ctx)
+
 	}
 
 	// Pass through to textinput
@@ -134,6 +185,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch m.state {
+	case stateValidating:
+		// Validation is near-instant, ignore keys
+		return m, nil
+
 	case stateIdle, stateStreaming:
 		// Arrow-up/down: browse prompt history
 		if m.state == stateIdle && isUp(msg) {
@@ -239,6 +294,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.history.Reset()
 		m.state = stateIdle
 		m.command = ""
+		m.syntaxWarning = ""
 		m.debounceTag++
 
 		var cmd tea.Cmd
@@ -291,15 +347,11 @@ func (m Model) handleStreamChunk(msg streamChunkMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if msg.done {
-		// Stream complete — clean up the command and check safety
+		// Stream complete — clean up and validate syntax before proceeding
 		m.command = cleanCommand(m.command)
-		if warning := safety.Check(m.command); warning != "" {
-			m.warning = warning
-			m.state = stateConfirming
-		} else {
-			m.state = stateReady
-		}
-		return m, nil
+		m.syntaxWarning = ""
+		m.state = stateValidating
+		return m, validateCommand(m.command)
 	}
 
 	m.command += msg.content
@@ -349,7 +401,7 @@ func (m Model) View() string {
 	if commandContent != "" {
 		var cmdStyle lipgloss.Style
 		switch m.state {
-		case stateStreaming:
+		case stateStreaming, stateValidating:
 			cmdStyle = commandStreamingStyle
 		case stateConfirming:
 			cmdStyle = commandUnsafeStyle
@@ -373,7 +425,13 @@ func (m Model) commandView() string {
 			return streamingText.Render("thinking...")
 		}
 		return m.command + streamingText.Render("...")
+	case stateValidating:
+		return m.command + streamingText.Render(" validating...")
 	case stateReady:
+		if m.syntaxWarning != "" {
+			return m.command + "\n" +
+				syntaxWarningStyle.Render("syntax warning: "+m.syntaxWarning)
+		}
 		return m.command
 	case stateConfirming:
 		return m.command + "\n" +
@@ -391,6 +449,8 @@ func (m Model) statusText() string {
 	switch m.state {
 	case stateStreaming:
 		return "streaming... | ctrl+c to quit"
+	case stateValidating:
+		return "validating... | ctrl+c to quit"
 	case stateReady:
 		return "enter to execute | esc to cancel | ctrl+c to quit"
 	case stateConfirming:

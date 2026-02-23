@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/hbd/shelley/config"
+	"github.com/hbd/shelley/history"
 	"github.com/hbd/shelley/llm"
 	"github.com/hbd/shelley/tui"
 )
@@ -18,11 +20,25 @@ const zshInit = `# shelley (jk) - natural language shell command generator
 # Add to your .zshrc: eval "$(jk --init)"
 jk() {
   local tmpfile="${TMPDIR:-/tmp}/shelley-$$"
+  local errfile="$HOME/.config/shelley/last_error.json"
   command jk "$@"
   if [[ -f "$tmpfile" ]]; then
     local cmd=$(<"$tmpfile")
     command rm -f "$tmpfile"
-    [[ -n "$cmd" ]] && print -z -- "$cmd"
+    if [[ -n "$cmd" ]]; then
+      print -s -- "$cmd"
+      echo "$ $cmd"
+      eval "$cmd"
+      local rc=$?
+      if [[ $rc -ne 0 ]]; then
+        command mkdir -p "$(dirname "$errfile")"
+        printf '{"command":"%s","exit_code":%d}\n' \
+          "$(echo "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
+        echo "command failed (exit $rc) — run jk --fix to retry with error context"
+      else
+        command rm -f "$errfile" 2>/dev/null
+      fi
+    fi
   fi
 }`
 
@@ -30,24 +46,41 @@ const bashInit = `# shelley (jk) - natural language shell command generator
 # Add to your .bashrc: eval "$(jk --init)"
 jk() {
   local tmpfile="${TMPDIR:-/tmp}/shelley-$$"
+  local errfile="$HOME/.config/shelley/last_error.json"
   command jk "$@"
   if [[ -f "$tmpfile" ]]; then
     local cmd=$(<"$tmpfile")
     command rm -f "$tmpfile"
     if [[ -n "$cmd" ]]; then
-      read -e -i "$cmd" -p "$ " cmd
+      history -s -- "$cmd"
+      echo "$ $cmd"
       eval "$cmd"
+      local rc=$?
+      if [[ $rc -ne 0 ]]; then
+        command mkdir -p "$(dirname "$errfile")"
+        printf '{"command":"%s","exit_code":%d}\n' \
+          "$(echo "$cmd" | sed 's/"/\\"/g')" "$rc" > "$errfile"
+        echo "command failed (exit $rc) — run jk --fix to retry with error context"
+      else
+        command rm -f "$errfile" 2>/dev/null
+      fi
     fi
   fi
 }`
+
+// errorInfo matches the JSON written by the shell wrapper on command failure.
+type errorInfo struct {
+	Command  string `json:"command"`
+	ExitCode int    `json:"exit_code"`
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--init" {
 		shell := os.Getenv("SHELL")
 		if strings.Contains(shell, "bash") {
-			fmt.Print(bashInit)
+			os.Stdout.WriteString(bashInit)
 		} else {
-			fmt.Print(zshInit)
+			os.Stdout.WriteString(zshInit)
 		}
 		return
 	}
@@ -64,8 +97,18 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Check for --fix mode
+	var fix *tui.FixInfo
+	if len(os.Args) > 1 && os.Args[1] == "--fix" {
+		fix = loadFixContext()
+		if fix == nil {
+			fmt.Fprintln(os.Stderr, "shelley: no previous error to fix")
+			os.Exit(1)
+		}
+	}
+
 	client := llm.NewClient(cfg.APIKey, cfg.BaseURL)
-	model := tui.New(client, cfg.Model)
+	model := tui.New(client, cfg.Model, fix)
 
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	finalModel, err := p.Run()
@@ -75,11 +118,43 @@ func main() {
 	}
 
 	// Write the command to a temp file keyed by parent shell PID.
-	// The shell wrapper function reads it and loads it via print -z.
+	// The shell wrapper function reads it and executes it.
 	if m, ok := finalModel.(tui.Model); ok {
 		if cmd := m.FinalCommand(); cmd != "" {
 			tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("shelley-%d", os.Getppid()))
 			os.WriteFile(tmpFile, []byte(cmd), 0600)
 		}
+	}
+}
+
+// loadFixContext reads the last error file and looks up the original prompt.
+func loadFixContext() *tui.FixInfo {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+
+	errPath := filepath.Join(home, ".config", "shelley", "last_error.json")
+	data, err := os.ReadFile(errPath)
+	if err != nil {
+		return nil
+	}
+
+	var ei errorInfo
+	if err := json.Unmarshal(data, &ei); err != nil || ei.Command == "" {
+		return nil
+	}
+
+	// Clean up the error file
+	os.Remove(errPath)
+
+	// Look up the original prompt from history
+	h := history.Load()
+	prompt := h.FindByCommand(ei.Command)
+
+	return &tui.FixInfo{
+		Command:  ei.Command,
+		ExitCode: ei.ExitCode,
+		Prompt:   prompt,
 	}
 }

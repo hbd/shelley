@@ -3,6 +3,8 @@ package tui
 import (
 	"context"
 	"io"
+	"os/exec"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -23,6 +25,11 @@ type streamChunkMsg struct {
 
 type streamErrMsg struct {
 	err error
+}
+
+type validateResultMsg struct {
+	command   string
+	syntaxErr string
 }
 
 // --- Commands ---
@@ -82,6 +89,20 @@ func readNextChunk(stream *openai.ChatCompletionStream) tea.Cmd {
 			stream:  stream,
 			done:    false,
 		}
+	}
+}
+
+// validateCommand runs bash -n -c to syntax-check a command without executing it.
+func validateCommand(cmd string) tea.Cmd {
+	return func() tea.Msg {
+		out, err := exec.Command("bash", "-n", "-c", cmd).CombinedOutput()
+		if err != nil {
+			return validateResultMsg{
+				command:   cmd,
+				syntaxErr: strings.TrimSpace(string(out)),
+			}
+		}
+		return validateResultMsg{command: cmd}
 	}
 }
 
