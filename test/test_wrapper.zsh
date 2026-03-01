@@ -34,7 +34,7 @@ fail() { ((FAIL++)); log "  ✗ $1 — $2" }
 cleanup() {
   # Preserve results file, clean up the rest
   rm -f "$TEST_DIR/real-jk" "$TEST_DIR/jk" "$TEST_DIR/output" \
-        "$TEST_DIR"/shelley-* "$TEST_DIR"/shelley-run-* "$ERRFILE"
+        "$TEST_DIR"/shelley-* "$TEST_DIR"/shelley-run-* "$TEST_DIR"/shelley-env-* "$ERRFILE"
 }
 trap cleanup EXIT
 
@@ -45,8 +45,10 @@ log "Building jk..."
 # ── Mock binary ─────────────────────────────────────────────────────────────
 # The mock replaces the TUI: it writes $SHELLEY_TEST_CMD to the temp file
 # that the wrapper expects, then exits.  --init is forwarded to the real binary.
+# Also records whether JK_WRAPPER was set (for env var test).
 print '#!/usr/bin/env zsh
 [[ "${1:-}" == "--init" ]] && exec "$SHELLEY_REAL_BIN" --init
+[[ "${JK_WRAPPER:-}" == "1" ]] && print "JK_WRAPPER=1" > "${TMPDIR:-/tmp}/shelley-env-$$"
 [[ -n "${SHELLEY_TEST_CMD:-}" ]] && print -r -- "$SHELLEY_TEST_CMD" > "${TMPDIR:-/tmp}/shelley-$PPID"
 exit 0' > "$TEST_DIR/jk"
 chmod +x "$TEST_DIR/jk"
@@ -147,6 +149,20 @@ if grep -q 'world' "$OUTPUT"; then
 else
   fail "pipes and quotes work" "$(cat "$OUTPUT" 2>/dev/null)"
 fi
+
+# 11. Wrapper sets JK_WRAPPER=1 for the binary
+run_jk 'true'
+# The mock writes a marker file when JK_WRAPPER=1 is received
+local envfile
+for f in "$TEST_DIR"/shelley-env-*; do
+  [[ -f "$f" ]] && envfile="$f" && break
+done
+if [[ -n "${envfile:-}" ]] && grep -q 'JK_WRAPPER=1' "$envfile"; then
+  pass "wrapper sets JK_WRAPPER=1"
+else
+  fail "wrapper sets JK_WRAPPER=1" "env marker not found"
+fi
+rm -f "$TEST_DIR"/shelley-env-*
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 log "\n$PASS passed, $FAIL failed"

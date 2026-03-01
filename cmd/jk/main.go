@@ -21,7 +21,7 @@ const zshInit = `# shelley (jk) - natural language shell command generator
 jk() {
   local tmpfile="${TMPDIR:-/tmp}/shelley-$$"
   local errfile="$HOME/.config/shelley/last_error.json"
-  command jk "$@"
+  JK_WRAPPER=1 command jk "$@"
   if [[ -f "$tmpfile" ]]; then
     local cmd=$(<"$tmpfile")
     command rm -f "$tmpfile"
@@ -50,7 +50,7 @@ const bashInit = `# shelley (jk) - natural language shell command generator
 jk() {
   local tmpfile="${TMPDIR:-/tmp}/shelley-$$"
   local errfile="$HOME/.config/shelley/last_error.json"
-  command jk "$@"
+  JK_WRAPPER=1 command jk "$@"
   if [[ -f "$tmpfile" ]]; then
     local cmd=$(<"$tmpfile")
     command rm -f "$tmpfile"
@@ -123,12 +123,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Write the command to a temp file keyed by parent shell PID.
-	// The shell wrapper function reads it and executes it.
+	// Pass the generated command back to the shell wrapper for execution.
 	if m, ok := finalModel.(tui.Model); ok {
 		if cmd := m.FinalCommand(); cmd != "" {
-			tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("shelley-%d", os.Getppid()))
-			os.WriteFile(tmpFile, []byte(cmd), 0600)
+			if os.Getenv("JK_WRAPPER") == "1" {
+				// Wrapper is active — write to temp file for it to pick up.
+				tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("shelley-%d", os.Getppid()))
+				if err := os.WriteFile(tmpFile, []byte(cmd), 0600); err != nil {
+					fmt.Fprintf(os.Stderr, "shelley: failed to write command: %v\n", err)
+				}
+			} else {
+				// No wrapper — print the command so the user can copy it.
+				fmt.Println(cmd)
+				fmt.Fprintln(os.Stderr, "hint: run eval \"$(jk --init)\" to execute commands directly")
+			}
 		}
 	}
 }
