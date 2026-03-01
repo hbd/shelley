@@ -46,8 +46,11 @@ func Load() (Config, error) {
 	}
 
 	// Env vars override file config
-	if key := os.Getenv("BASETEN_API_KEY"); key != "" {
-		cfg.APIKey = key
+	for _, key := range []string{"SHELLEY_API_KEY", "BASETEN_API_KEY", "OPENAI_API_KEY"} {
+		if v := os.Getenv(key); v != "" {
+			cfg.APIKey = v
+			break
+		}
 	}
 	if url := os.Getenv("SHELLEY_BASE_URL"); url != "" {
 		cfg.BaseURL = url
@@ -57,7 +60,7 @@ func Load() (Config, error) {
 	}
 
 	if cfg.APIKey == "" {
-		return cfg, fmt.Errorf("no API key found: set BASETEN_API_KEY or add api_key to ~/.config/shelley/config.toml")
+		return cfg, fmt.Errorf("no API key found: set SHELLEY_API_KEY, OPENAI_API_KEY, or BASETEN_API_KEY, or add api_key to ~/.config/shelley/config.toml")
 	}
 
 	return cfg, nil

@@ -60,4 +60,12 @@ var (
 	confirmStyle = lipgloss.NewStyle().
 			Foreground(colorCyan).
 			Bold(true)
+
+	// Explanation text (tab-to-explain)
+	explainStyle = lipgloss.NewStyle().
+			Foreground(colorGray)
+
+	// Help box
+	commandHelpStyle = commandBoxBase.
+				BorderForeground(colorGray)
 )

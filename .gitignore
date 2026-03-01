@@ -8,3 +8,4 @@ shelley
 *.out
 .env
 .testrun/
+.DS_Store

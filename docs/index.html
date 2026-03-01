@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jk - natural language shell commands</title>
+<style>
+  :root {
+    --cream: #FDF6E3;
+    --cream-dark: #F5EDDA;
+    --black: #1a1a1a;
+    --gray: #6e6e6e;
+    --gray-light: #b0a890;
+    --green: #4a7c59;
+    --yellow: #b58900;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    background: var(--cream);
+    color: var(--black);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .container {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Header */
+  header {
+    padding: 80px 0 48px;
+    text-align: center;
+  }
+
+  header h1 {
+    font-size: 3rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-bottom: 16px;
+  }
+
+  header p {
+    font-size: 1.15rem;
+    color: var(--gray);
+    max-width: 480px;
+    margin: 0 auto;
+  }
+
+  /* Terminal mockup */
+  .terminal {
+    background: var(--black);
+    border-radius: 8px;
+    margin: 48px 0;
+    overflow: hidden;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.12);
+  }
+
+  .terminal-bar {
+    background: #2d2d2d;
+    padding: 10px 16px;
+    display: flex;
+    gap: 8px;
+  }
+
+  .terminal-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+  }
+
+  .terminal-dot.red { background: #ff5f57; }
+  .terminal-dot.yellow { background: #ffbd2e; }
+  .terminal-dot.green { background: #28c840; }
+
+  .terminal-body {
+    padding: 20px 24px;
+    font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+    font-size: 0.85rem;
+    line-height: 1.7;
+    overflow-x: auto;
+  }
+
+  .terminal-body .prompt {
+    color: #888;
+  }
+
+  .terminal-body .cmd {
+    color: #f8f8f2;
+  }
+
+  .terminal-body .box {
+    color: #888;
+  }
+
+  .terminal-body .green-border {
+    color: #28c840;
+  }
+
+  .terminal-body .yellow-border {
+    color: #ffbd2e;
+  }
+
+  .terminal-body .purple-border {
+    color: #874BFD;
+  }
+
+  .terminal-body .gray-text {
+    color: #888;
+  }
+
+  .terminal-body .status {
+    color: #666;
+    font-size: 0.8rem;
+  }
+
+  .terminal-body .input-text {
+    color: #f8f8f2;
+  }
+
+  .terminal-body .explain-text {
+    color: #888;
+  }
+
+  /* Sections */
+  section {
+    padding: 40px 0;
+  }
+
+  section + section {
+    border-top: 1px solid var(--cream-dark);
+  }
+
+  h2 {
+    font-size: 1.4rem;
+    font-weight: 600;
+    margin-bottom: 20px;
+    letter-spacing: -0.01em;
+  }
+
+  p + p {
+    margin-top: 12px;
+  }
+
+  /* Feature grid */
+  .features {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+    margin-top: 8px;
+  }
+
+  @media (max-width: 540px) {
+    .features { grid-template-columns: 1fr; }
+    header { padding: 48px 0 32px; }
+    header h1 { font-size: 2.2rem; }
+  }
+
+  .feature h3 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    margin-bottom: 4px;
+  }
+
+  .feature p {
+    font-size: 0.9rem;
+    color: var(--gray);
+  }
+
+  /* Code blocks */
+  code {
+    font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+    font-size: 0.85em;
+    background: var(--cream-dark);
+    padding: 2px 6px;
+    border-radius: 3px;
+  }
+
+  pre {
+    background: var(--black);
+    color: #f8f8f2;
+    border-radius: 6px;
+    padding: 16px 20px;
+    font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+    font-size: 0.85rem;
+    line-height: 1.6;
+    overflow-x: auto;
+    margin-top: 12px;
+  }
+
+  /* Install section */
+  .install-steps {
+    margin-top: 16px;
+  }
+
+  .install-steps li {
+    list-style: none;
+    padding: 8px 0;
+    font-size: 0.95rem;
+  }
+
+  .install-steps li + li {
+    border-top: 1px solid var(--cream-dark);
+  }
+
+  .step-num {
+    display: inline-block;
+    width: 24px;
+    height: 24px;
+    background: var(--black);
+    color: var(--cream);
+    border-radius: 50%;
+    text-align: center;
+    font-size: 0.75rem;
+    line-height: 24px;
+    font-weight: 600;
+    margin-right: 10px;
+    vertical-align: middle;
+  }
+
+  /* Footer */
+  footer {
+    padding: 40px 0;
+    text-align: center;
+    color: var(--gray-light);
+    font-size: 0.85rem;
+    border-top: 1px solid var(--cream-dark);
+  }
+
+  footer a {
+    color: var(--gray);
+    text-decoration: none;
+    border-bottom: 1px solid var(--gray-light);
+  }
+
+  footer a:hover {
+    color: var(--black);
+    border-bottom-color: var(--black);
+  }
+
+  a {
+    color: var(--black);
+    text-decoration: none;
+    border-bottom: 1px solid var(--gray-light);
+  }
+
+  a:hover {
+    border-bottom-color: var(--black);
+  }
+</style>
+</head>
+<body>
+
+<div class="container">
+
+  <header>
+    <h1>jk</h1>
+    <p>Type what you want to do. Get a shell command. Press Enter to run it.</p>
+  </header>
+
+  <!-- Terminal: prompt + streaming -->
+  <div class="terminal">
+    <div class="terminal-bar">
+      <div class="terminal-dot red"></div>
+      <div class="terminal-dot yellow"></div>
+      <div class="terminal-dot green"></div>
+    </div>
+    <div class="terminal-body">
+      <div><span class="purple-border">&#9581;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9584;</span></div>
+      <div><span class="purple-border">&#9474;</span> <span class="gray-text">&gt;</span> <span class="input-text">find go files containing 'error'</span><span class="purple-border" style="float:right">&#9474;</span></div>
+      <div><span class="purple-border">&#9581;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9584;</span></div>
+      <div><span class="green-border">&#9581;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9584;</span></div>
+      <div><span class="green-border">&#9474;</span> <span class="cmd">find . -name '*.go' -type f -exec grep -l 'error' {} \;</span><span class="green-border" style="float:right">&#9474;</span></div>
+      <div><span class="green-border">&#9474;</span> <span class="explain-text"> &#9500;&#9472; .              search from current directory</span><span class="green-border" style="float:right">&#9474;</span></div>
+      <div><span class="green-border">&#9474;</span> <span class="explain-text"> &#9500;&#9472; -name '*.go'   match filenames ending in .go</span><span class="green-border" style="float:right">&#9474;</span></div>
+      <div><span class="green-border">&#9474;</span> <span class="explain-text"> &#9500;&#9472; -type f         regular files only</span><span class="green-border" style="float:right">&#9474;</span></div>
+      <div><span class="green-border">&#9474;</span> <span class="explain-text"> &#9492;&#9472; -exec ... \;    run grep on each match</span><span class="green-border" style="float:right">&#9474;</span></div>
+      <div><span class="green-border">&#9581;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9472;&#9584;</span></div>
+      <div><br></div>
+      <div><span class="status">enter to execute | tab to explain | esc to cancel | ctrl+c to quit</span></div>
+    </div>
+  </div>
+
+  <section>
+    <h2>How it works</h2>
+    <p><code>jk</code> opens a terminal UI where you describe what you want in plain English. An LLM streams a shell command in real time. The command is syntax-checked and scanned for dangerous patterns before you can run it.</p>
+    <p>Press <strong>Enter</strong> to execute. The command runs in your actual shell session with full access to your environment, aliases, and functions. It shows up in your shell history.</p>
+    <p>Press <strong>Tab</strong> to see a tree-style breakdown of the command before deciding.</p>
+  </section>
+
+  <section>
+    <h2>Install</h2>
+    <ul class="install-steps">
+      <li><span class="step-num">1</span> <code>go install github.com/hbd/shelley/cmd/jk@latest</code></li>
+      <li><span class="step-num">2</span> <code>make setup</code> &mdash; or add <code>eval "$(jk --init)"</code> to your shell rc file</li>
+      <li><span class="step-num">3</span> Set <code>OPENAI_API_KEY</code>, <code>SHELLEY_API_KEY</code>, or <code>BASETEN_API_KEY</code></li>
+    </ul>
+    <p style="margin-top:16px; font-size:0.9rem; color:var(--gray)">Works with any OpenAI-compatible provider: OpenAI, Baseten, Ollama, Together AI, vLLM, etc.</p>
+  </section>
+
+  <section>
+    <h2>Features</h2>
+    <div class="features">
+      <div class="feature">
+        <h3>Streaming generation</h3>
+        <p>See the command as it's generated, token by token. No waiting for a full response.</p>
+      </div>
+      <div class="feature">
+        <h3>Syntax validation</h3>
+        <p>Every command is checked with <code>bash -n</code> before it turns green. Syntax errors are flagged.</p>
+      </div>
+      <div class="feature">
+        <h3>Safety checks</h3>
+        <p>Dangerous patterns like <code>rm -rf /</code>, <code>mkfs</code>, and <code>curl | sh</code> require explicit confirmation.</p>
+      </div>
+      <div class="feature">
+        <h3>Error recovery</h3>
+        <p>When a command fails, run <code>jk --fix</code> to retry with the error context. The LLM corrects the command.</p>
+      </div>
+      <div class="feature">
+        <h3>Command explanation</h3>
+        <p>Press Tab to see a tree-style breakdown of what each flag and argument does.</p>
+      </div>
+      <div class="feature">
+        <h3>Context-aware</h3>
+        <p>Sends your OS, shell, working directory, and recent history to tailor commands to your environment.</p>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<footer>
+  <div class="container">
+    <a href="https://github.com/hbd/shelley">GitHub</a>
+  </div>
+</footer>
+
+</body>
+</html>

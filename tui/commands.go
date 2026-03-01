@@ -92,6 +92,57 @@ func readNextChunk(stream *openai.ChatCompletionStream) tea.Cmd {
 	}
 }
 
+// --- Explain ---
+
+const explainSystemPrompt = `Break down a shell command into a tree of its parts. Output ONLY the tree, no other text.
+
+Example for "find . -name '*.go' -type f -exec grep -l 'error' {} \;":
+ ├─ .              search from current directory
+ ├─ -name '*.go'   match filenames ending in .go
+ ├─ -type f         regular files only
+ └─ -exec … \;     run grep -l 'error' on each match
+                      └─ -l  print only filenames with matches
+
+Example for "ls -la /tmp":
+ ├─ -l    long format (permissions, size, date)
+ ├─ -a    include hidden files
+ └─ /tmp  target directory
+
+Rules:
+- Use ├─ for all items except last, └─ for last
+- Keep descriptions under 50 characters
+- Do NOT repeat the command`
+
+type explainResultMsg struct {
+	explanation string
+	err         error
+}
+
+// explainCommand asks the LLM for a tree-style breakdown of the command.
+func explainCommand(client *openai.Client, model, command string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), explainTimeout)
+		defer cancel()
+		resp, err := client.CreateChatCompletion(
+			ctx,
+			openai.ChatCompletionRequest{
+				Model: model,
+				Messages: []openai.ChatCompletionMessage{
+					{Role: openai.ChatMessageRoleSystem, Content: explainSystemPrompt},
+					{Role: openai.ChatMessageRoleUser, Content: command},
+				},
+			},
+		)
+		if err != nil {
+			return explainResultMsg{err: err}
+		}
+		if len(resp.Choices) > 0 {
+			return explainResultMsg{explanation: resp.Choices[0].Message.Content}
+		}
+		return explainResultMsg{}
+	}
+}
+
 // validateCommand runs bash -n -c to syntax-check a command without executing it.
 func validateCommand(cmd string) tea.Cmd {
 	return func() tea.Msg {

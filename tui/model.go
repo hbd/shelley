@@ -20,7 +20,11 @@ import (
 // Ensure Model satisfies tea.Model interface.
 var _ tea.Model = Model{}
 
-const debounceDelay = 500 * time.Millisecond
+const (
+	debounceDelay  = 500 * time.Millisecond
+	streamTimeout  = 5 * time.Second
+	explainTimeout = 5 * time.Second
+)
 
 // state represents the current TUI state.
 type state int
@@ -31,6 +35,7 @@ const (
 	stateValidating        // running syntax check on completed command
 	stateReady             // command is ready to execute
 	stateConfirming        // command flagged as unsafe, awaiting y/n
+	stateHelp              // showing help screen
 )
 
 // FixInfo carries context from a previously failed command for --fix mode.
@@ -39,6 +44,20 @@ type FixInfo struct {
 	ExitCode int
 	Prompt   string // original prompt that generated the failed command
 }
+
+const helpText = `jk — natural language shell commands
+
+Keys
+  Enter       Execute the generated command
+  Tab         Explain command (tree breakdown of flags and args)
+  Esc         Cancel current command, return to editing
+  Up/Down     Browse prompt history
+  Ctrl+C      Quit
+
+Commands
+  /help       Show this help
+
+When a command fails, run jk --fix to retry with error context.`
 
 // startFixMsg triggers auto-streaming in --fix mode.
 type startFixMsg struct{}
@@ -64,6 +83,11 @@ type Model struct {
 	finalCmd      string // command to execute after TUI exits
 	finalPrompt   string // prompt that generated the final command
 	fixMode       bool   // true when launched via --fix
+
+	// Explain (tab-to-explain)
+	explanation string // cached LLM explanation for current command
+	explaining  bool   // true while explain request is in flight
+	showExplain bool   // true when explanation is visible
 
 	// History
 	history *history.History
@@ -140,7 +164,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleStreamChunk(msg)
 
 	case streamErrMsg:
-		m.err = msg.err
+		if context.DeadlineExceeded == msg.err || strings.Contains(msg.err.Error(), "deadline exceeded") {
+			m.err = fmt.Errorf("request timed out — try again")
+		} else {
+			m.err = msg.err
+		}
 		m.state = stateIdle
 		return m, nil
 
@@ -159,11 +187,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case explainResultMsg:
+		m.explaining = false
+		if msg.err == nil && msg.explanation != "" {
+			m.explanation = strings.TrimSpace(msg.explanation)
+		}
+		return m, nil
+
 	case startFixMsg:
 		m.state = stateStreaming
 		m.command = ""
 		m.err = nil
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
 		m.streamCancel = cancel
 		return m, streamCompletion(m.client, m.model, m.systemPrompt, m.input.Value(), ctx)
 
@@ -196,6 +231,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.input.SetValue(entry.Prompt)
 				m.input.CursorEnd()
 				m.command = entry.Command
+				m.resetExplanation()
 				if m.command != "" {
 					m.state = stateReady
 				}
@@ -207,6 +243,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.input.SetValue(entry.Prompt)
 				m.input.CursorEnd()
 				m.command = entry.Command
+				m.resetExplanation()
 				if m.command != "" {
 					m.state = stateReady
 				} else {
@@ -216,6 +253,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Slash commands (idle only)
+		if isEnter(msg) && m.state == stateIdle && strings.HasPrefix(strings.TrimSpace(m.input.Value()), "/") {
+			return m.handleSlashCommand(strings.TrimSpace(m.input.Value()))
+		}
+
 		if isEnter(msg) && m.state == stateIdle && m.command == "" && m.input.Value() != "" {
 			// If user presses enter with no command yet, trigger immediately
 			m.cancelStream()
@@ -223,9 +265,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.state = stateStreaming
 			m.command = ""
 			m.err = nil
+			m.resetExplanation()
 			m.history.Reset()
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
 			m.streamCancel = cancel
 
 			return m, streamCompletion(m.client, m.model, m.systemPrompt, m.input.Value(), ctx)
@@ -242,6 +285,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.state = stateIdle
 		m.command = ""
 		m.err = nil
+		m.resetExplanation()
 		m.debounceTag++
 
 		var cmd tea.Cmd
@@ -253,6 +297,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		return m, tea.Batch(cmd, debounceCmd(m.debounceTag))
 
+	case stateHelp:
+		// Any key dismisses help
+		m.state = stateIdle
+		return m, nil
+
 	case stateReady:
 		if isEnter(msg) {
 			// Store command and exit TUI — main.go will execute it
@@ -261,11 +310,24 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.history.Append(m.finalPrompt, m.finalCmd)
 			return m, tea.Quit
 		}
+		if isTab(msg) {
+			if m.showExplain {
+				m.showExplain = false
+				return m, nil
+			}
+			m.showExplain = true
+			if m.explanation != "" {
+				return m, nil
+			}
+			m.explaining = true
+			return m, explainCommand(m.client, m.model, m.command)
+		}
 		if isUp(msg) {
 			if entry, ok := m.history.Up(m.input.Value()); ok {
 				m.input.SetValue(entry.Prompt)
 				m.input.CursorEnd()
 				m.command = entry.Command
+				m.resetExplanation()
 				if m.command == "" {
 					m.state = stateIdle
 				}
@@ -277,6 +339,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.input.SetValue(entry.Prompt)
 				m.input.CursorEnd()
 				m.command = entry.Command
+				m.resetExplanation()
 				if m.command == "" {
 					m.state = stateIdle
 				}
@@ -287,6 +350,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// Cancel, go back to idle
 			m.state = stateIdle
 			m.command = ""
+			m.resetExplanation()
 			m.history.Reset()
 			return m, nil
 		}
@@ -295,6 +359,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.state = stateIdle
 		m.command = ""
 		m.syntaxWarning = ""
+		m.resetExplanation()
 		m.debounceTag++
 
 		var cmd tea.Cmd
@@ -308,10 +373,23 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.history.Append(m.finalPrompt, m.finalCmd)
 			return m, tea.Quit
 		}
+		if isTab(msg) {
+			if m.showExplain {
+				m.showExplain = false
+				return m, nil
+			}
+			m.showExplain = true
+			if m.explanation != "" {
+				return m, nil
+			}
+			m.explaining = true
+			return m, explainCommand(m.client, m.model, m.command)
+		}
 		// Any other key cancels
 		m.state = stateIdle
 		m.command = ""
 		m.warning = ""
+		m.resetExplanation()
 		return m, nil
 
 	}
@@ -330,11 +408,16 @@ func (m Model) handleDebounce(msg debounceMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Don't stream slash commands
+	if strings.HasPrefix(strings.TrimSpace(prompt), "/") {
+		return m, nil
+	}
+
 	m.state = stateStreaming
 	m.command = ""
 	m.err = nil
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
 	m.streamCancel = cancel
 
 	return m, streamCompletion(m.client, m.model, m.systemPrompt, prompt, ctx)
@@ -349,6 +432,11 @@ func (m Model) handleStreamChunk(msg streamChunkMsg) (tea.Model, tea.Cmd) {
 	if msg.done {
 		// Stream complete — clean up and validate syntax before proceeding
 		m.command = cleanCommand(m.command)
+		if m.command == "" {
+			m.state = stateIdle
+			m.err = fmt.Errorf("no command generated — try rephrasing")
+			return m, nil
+		}
 		m.syntaxWarning = ""
 		m.state = stateValidating
 		return m, validateCommand(m.command)
@@ -363,6 +451,25 @@ func (m *Model) cancelStream() {
 	if m.streamCancel != nil {
 		m.streamCancel()
 		m.streamCancel = nil
+	}
+}
+
+func (m *Model) resetExplanation() {
+	m.explanation = ""
+	m.showExplain = false
+	m.explaining = false
+}
+
+func (m Model) handleSlashCommand(input string) (tea.Model, tea.Cmd) {
+	switch input {
+	case "/help":
+		m.state = stateHelp
+		m.input.SetValue("")
+		return m, nil
+	default:
+		m.err = fmt.Errorf("unknown command: %s (try /help)", input)
+		m.input.SetValue("")
+		return m, nil
 	}
 }
 
@@ -405,6 +512,8 @@ func (m Model) View() string {
 			cmdStyle = commandStreamingStyle
 		case stateConfirming:
 			cmdStyle = commandUnsafeStyle
+		case stateHelp:
+			cmdStyle = commandHelpStyle
 		default:
 			cmdStyle = commandReadyStyle
 		}
@@ -428,15 +537,34 @@ func (m Model) commandView() string {
 	case stateValidating:
 		return m.command + streamingText.Render(" validating...")
 	case stateReady:
+		var parts []string
+		parts = append(parts, m.command)
 		if m.syntaxWarning != "" {
-			return m.command + "\n" +
-				syntaxWarningStyle.Render("syntax warning: "+m.syntaxWarning)
+			parts = append(parts, syntaxWarningStyle.Render("syntax warning: "+m.syntaxWarning))
 		}
-		return m.command
+		if m.showExplain {
+			if m.explaining {
+				parts = append(parts, explainStyle.Render("  explaining..."))
+			} else if m.explanation != "" {
+				parts = append(parts, explainStyle.Render(m.explanation))
+			}
+		}
+		return strings.Join(parts, "\n")
 	case stateConfirming:
-		return m.command + "\n" +
-			warningStyle.Render(m.warning) + "\n" +
-			confirmStyle.Render("execute anyway? (y/N)")
+		var parts []string
+		parts = append(parts, m.command)
+		if m.showExplain {
+			if m.explaining {
+				parts = append(parts, explainStyle.Render("  explaining..."))
+			} else if m.explanation != "" {
+				parts = append(parts, explainStyle.Render(m.explanation))
+			}
+		}
+		parts = append(parts, warningStyle.Render(m.warning))
+		parts = append(parts, confirmStyle.Render("execute anyway? (y/N)"))
+		return strings.Join(parts, "\n")
+	case stateHelp:
+		return helpText
 	default:
 		if m.err != nil {
 			return warningStyle.Render(fmt.Sprintf("error: %v", m.err))
@@ -452,10 +580,12 @@ func (m Model) statusText() string {
 	case stateValidating:
 		return "validating... | ctrl+c to quit"
 	case stateReady:
-		return "enter to execute | esc to cancel | ctrl+c to quit"
+		return "enter to execute | tab to explain | esc to cancel | ctrl+c to quit"
 	case stateConfirming:
-		return "y to confirm | any key to cancel | ctrl+c to quit"
+		return "y to confirm | tab to explain | any key to cancel | ctrl+c to quit"
+	case stateHelp:
+		return "press any key to continue | ctrl+c to quit"
 	default:
-		return "type a prompt | ctrl+c to quit"
+		return "type a prompt | /help for commands | ctrl+c to quit"
 	}
 }
